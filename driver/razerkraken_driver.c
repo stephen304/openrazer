@@ -4,6 +4,9 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/completion.h>
+#include <linux/spinlock.h>
+#include <linux/ktime.h>
 #include <linux/slab.h>
 #include <linux/module.h>
 #include <linux/init.h>
@@ -12,6 +15,7 @@
 #include <linux/random.h>
 
 #include "razerkraken_driver.h"
+#include "razerkraken_v4.h"
 #include "razercommon.h"
 
 /*
@@ -23,6 +27,8 @@ MODULE_AUTHOR(DRIVER_AUTHOR);
 MODULE_DESCRIPTION(DRIVER_DESC);
 MODULE_VERSION(DRIVER_VERSION);
 MODULE_LICENSE(DRIVER_LICENSE);
+
+static void razer_kraken_disconnect(struct hid_device *hdev);
 
 /**
  * Print report to syslog
@@ -70,6 +76,159 @@ static int razer_kraken_send_control_msg(struct hid_device *hdev,struct razer_kr
         hid_warn(hdev, "Failed to send USB control message: %d\n", ret);
 
     return ret;
+}
+
+#define KRAKEN_V4_VENDOR_USAGE 0xFF140001
+#define KRAKEN_V4_TIMEOUT_MS 1000
+// USB numbers report types from 1, while Linux starts at 0.
+#define KRAKEN_V4_OUTPUT_VALUE (((HID_OUTPUT_REPORT + 1) << 8) | KRAKEN_V4_REPORT_ID)
+
+struct razer_kraken_v4_power {
+    spinlock_t lock; // Shared with the HID input callback
+    struct completion ready;
+    struct kraken_v4_reading level;
+    struct kraken_v4_reading status;
+    bool disconnected;
+};
+
+static bool kraken_v4_has_report(struct hid_device *hdev, enum hid_report_type type)
+{
+    struct hid_report *report = hdev->report_enum[type].report_id_hash[KRAKEN_V4_REPORT_ID];
+
+    return report && report->application == KRAKEN_V4_VENDOR_USAGE &&
+           hid_report_len(report) == KRAKEN_V4_REPORT_SIZE;
+}
+
+static int kraken_v4_start(struct razer_kraken_device *dev)
+{
+    struct hid_device *hdev = dev->hdev;
+    struct usb_device *usb_dev = dev->usb_dev;
+    int ret;
+
+    ret = hid_parse(hdev);
+    if (ret)
+        return ret;
+
+    // Receiver 056c exposes HID on interface 3 (#2298) or 5 (#2711, #2726).
+    // Both layouts share the same HID report descriptor, so match the vendor
+    // reports and leave input and hidraw usable on unrecognized interfaces.
+    if (dev->usb_interface_protocol != USB_INTERFACE_PROTOCOL_NONE ||
+            !kraken_v4_has_report(hdev, HID_INPUT_REPORT) ||
+            !kraken_v4_has_report(hdev, HID_OUTPUT_REPORT))
+        return hid_hw_start(hdev, HID_CONNECT_DEFAULT);
+
+    dev->v4 = devm_kzalloc(&hdev->dev, sizeof(*dev->v4), GFP_KERNEL);
+    if (!dev->v4)
+        return -ENOMEM;
+    spin_lock_init(&dev->v4->lock);
+    init_completion(&dev->v4->ready);
+
+    // The USB serial is all zeroes. Avoid a legacy EEPROM read and give
+    // each receiver its own D-Bus path, stable for the current USB port.
+    snprintf(dev->serial, sizeof(dev->serial), "KV4%03d%s", usb_dev->bus->busnum, usb_dev->devpath);
+    strreplace(dev->serial, '.', 'P');
+
+    ret = hid_hw_start(hdev, HID_CONNECT_DEFAULT);
+    if (ret)
+        return ret;
+
+    // Receive replies even when no input or hidraw clients are open.
+    ret = hid_hw_open(hdev);
+    if (ret)
+        hid_hw_stop(hdev);
+    return ret;
+}
+
+static struct kraken_v4_reading *kraken_v4_get_reading(struct razer_kraken_v4_power *power, u8 command)
+{
+    return command == KRAKEN_V4_CHARGE_LEVEL ? &power->level : &power->status;
+}
+
+static void kraken_v4_receive(struct razer_kraken_v4_power *power, const u8 *data, int size)
+{
+    enum kraken_v4_report_kind kind = kraken_v4_power_report(data, size);
+    struct kraken_v4_reading *reading;
+    unsigned long flags;
+
+    if (kind == KRAKEN_V4_IGNORE)
+        return;
+
+    reading = kraken_v4_get_reading(power, data[10]);
+    spin_lock_irqsave(&power->lock, flags);
+    if (kraken_v4_update_reading(reading, kind, data[13], ktime_get_boottime_seconds()))
+        complete(&power->ready);
+    spin_unlock_irqrestore(&power->lock, flags);
+}
+
+static int kraken_v4_query(struct razer_kraken_device *device, u8 command)
+{
+    struct razer_kraken_v4_power *power = device->v4;
+    struct kraken_v4_reading *reading = kraken_v4_get_reading(power, command);
+    struct usb_interface *intf = to_usb_interface(device->hdev->dev.parent);
+    u8 request[KRAKEN_V4_REPORT_SIZE];
+    unsigned long flags;
+    int ret, value = -1;
+    bool received = false;
+
+    // Serialize both commands. A reply can arrive before SET_REPORT returns.
+    mutex_lock(&device->lock);
+    spin_lock_irqsave(&power->lock, flags);
+    if (power->disconnected || ktime_get_boottime_seconds() < reading->expires) {
+        if (!power->disconnected)
+            value = reading->value;
+        spin_unlock_irqrestore(&power->lock, flags);
+        goto unlock;
+    }
+
+    // Limit retries while the receiver is connected but the headset is off.
+    reading->value = -1;
+    reading->expires = ktime_get_boottime_seconds() + KRAKEN_V4_CACHE_SECONDS;
+    spin_unlock_irqrestore(&power->lock, flags);
+
+    if (hid_hw_power(device->hdev, PM_HINT_FULLON))
+        goto unlock;
+
+    kraken_v4_power_request(request, command);
+    spin_lock_irqsave(&power->lock, flags);
+    if (power->disconnected) {
+        spin_unlock_irqrestore(&power->lock, flags);
+        goto power_put;
+    }
+    reinit_completion(&power->ready);
+    reading->pending = true;
+    spin_unlock_irqrestore(&power->lock, flags);
+
+    ret = usb_control_msg_send(device->usb_dev, 0, HID_REQ_SET_REPORT,
+                               USB_TYPE_CLASS | USB_RECIP_INTERFACE | USB_DIR_OUT,
+                               KRAKEN_V4_OUTPUT_VALUE, intf->cur_altsetting->desc.bInterfaceNumber,
+                               request, sizeof(request), KRAKEN_V4_TIMEOUT_MS, GFP_KERNEL);
+    if (!ret)
+        received = wait_for_completion_timeout(&power->ready, msecs_to_jiffies(KRAKEN_V4_TIMEOUT_MS)) != 0;
+
+    spin_lock_irqsave(&power->lock, flags);
+    reading->pending = false;
+    if (received && !power->disconnected)
+        value = reading->value;
+    spin_unlock_irqrestore(&power->lock, flags);
+power_put:
+    hid_hw_power(device->hdev, PM_HINT_NORMAL);
+unlock:
+    mutex_unlock(&device->lock);
+    return value;
+}
+
+static ssize_t kraken_v4_charge_level_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    int percent = kraken_v4_query(dev_get_drvdata(dev), KRAKEN_V4_CHARGE_LEVEL);
+
+    return sysfs_emit(buf, "%d\n", kraken_v4_charge_level(percent));
+}
+
+static ssize_t kraken_v4_charge_status_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+    int status = kraken_v4_query(dev_get_drvdata(dev), KRAKEN_V4_CHARGE_STATUS);
+
+    return sysfs_emit(buf, "%d\n", kraken_v4_charge_status(status));
 }
 
 /**
@@ -194,6 +353,10 @@ static ssize_t razer_attr_read_device_type(struct device *dev, struct device_att
     char *device_type;
 
     switch (device->usb_pid) {
+    case USB_DEVICE_ID_RAZER_KRAKEN_V4:
+        device_type = "Razer Kraken V4";
+        break;
+
     case USB_DEVICE_ID_RAZER_KRAKEN_CLASSIC:
     case USB_DEVICE_ID_RAZER_KRAKEN_CLASSIC_ALT:
         device_type = "Razer Kraken 7.1";
@@ -605,6 +768,10 @@ static ssize_t razer_attr_read_firmware_version(struct device *dev, struct devic
     struct razer_kraken_device *device = dev_get_drvdata(dev);
     struct razer_kraken_request_report report = get_kraken_request_report(0x04, 0x20, 0x02, 0x0030);
 
+    // The V4 does not use the older Kraken EEPROM protocol.
+    if (device->usb_pid == USB_DEVICE_ID_RAZER_KRAKEN_V4)
+        return sysfs_emit(buf, "unknown\n");
+
     // Basically some simple caching
     if(device->firmware_version[0] != 1) {
 
@@ -679,6 +846,8 @@ static DEVICE_ATTR(device_type,             0440, razer_attr_read_device_type,  
 static DEVICE_ATTR(device_serial,           0440, razer_attr_read_device_serial,              NULL);
 static DEVICE_ATTR(device_mode,             0660, razer_attr_read_device_mode,                razer_attr_write_device_mode);
 static DEVICE_ATTR(firmware_version,        0440, razer_attr_read_firmware_version,           NULL);
+static DEVICE_ATTR(charge_level,            0440, kraken_v4_charge_level_show,                NULL);
+static DEVICE_ATTR(charge_status,           0440, kraken_v4_charge_status_show,               NULL);
 
 static DEVICE_ATTR(matrix_current_effect,   0440, razer_attr_read_matrix_current_effect,      NULL);
 static DEVICE_ATTR(matrix_effect_none,      0220, NULL,                                       razer_attr_write_matrix_effect_none);
@@ -751,6 +920,21 @@ static int razer_kraken_probe(struct hid_device *hdev, const struct hid_device_i
     // Init data
     razer_kraken_init(dev, intf, hdev);
 
+    if (hdev->product == USB_DEVICE_ID_RAZER_KRAKEN_V4) {
+        // Use the host-order HID product ID for V4 lookups.
+        dev->usb_pid = hdev->product;
+        // Set up the input callback before exposing either power attribute.
+        hid_set_drvdata(hdev, dev);
+        retval = kraken_v4_start(dev);
+        if (retval) {
+            hid_set_drvdata(hdev, NULL);
+            kfree(dev);
+            return retval;
+        }
+        if (!dev->v4)
+            return 0;
+    }
+
     if(dev->usb_interface_protocol == USB_INTERFACE_PROTOCOL_NONE) {
         CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_version);                               // Get driver version
         CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_test);                                  // Test mode
@@ -760,6 +944,10 @@ static int razer_kraken_probe(struct hid_device *hdev, const struct hid_device_i
         CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_device_mode);                           // Get device mode
 
         switch(dev->usb_pid) {
+        case USB_DEVICE_ID_RAZER_KRAKEN_V4:
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_charge_level);
+            CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_charge_status);
+            break;
         case USB_DEVICE_ID_RAZER_KRAKEN_CLASSIC:
         case USB_DEVICE_ID_RAZER_KRAKEN_CLASSIC_ALT:
             CREATE_DEVICE_FILE(&hdev->dev, &dev_attr_matrix_effect_none);            // No effect
@@ -781,6 +969,9 @@ static int razer_kraken_probe(struct hid_device *hdev, const struct hid_device_i
         }
     }
 
+    if (dev->v4)
+        return 0;
+
     dev_set_drvdata(&hdev->dev, dev);
 
     if(hid_parse(hdev)) {
@@ -798,6 +989,10 @@ static int razer_kraken_probe(struct hid_device *hdev, const struct hid_device_i
     return 0;
 
 exit_free:
+    if (dev->v4) {
+        razer_kraken_disconnect(hdev);
+        return -EIO;
+    }
     kfree(dev);
     return retval;
 }
@@ -811,6 +1006,18 @@ static void razer_kraken_disconnect(struct hid_device *hdev)
 
     dev = hid_get_drvdata(hdev);
 
+    if (dev->v4) {
+        unsigned long flags;
+
+        // Wake any reader before device_remove_file waits for it to finish.
+        spin_lock_irqsave(&dev->v4->lock, flags);
+        dev->v4->disconnected = true;
+        complete_all(&dev->v4->ready);
+        spin_unlock_irqrestore(&dev->v4->lock, flags);
+    } else if (dev->usb_pid == USB_DEVICE_ID_RAZER_KRAKEN_V4) {
+        goto stop;
+    }
+
     if(dev->usb_interface_protocol == USB_INTERFACE_PROTOCOL_NONE) {
         device_remove_file(&hdev->dev, &dev_attr_version);                               // Get driver version
         device_remove_file(&hdev->dev, &dev_attr_test);                                  // Test mode
@@ -820,6 +1027,11 @@ static void razer_kraken_disconnect(struct hid_device *hdev)
         device_remove_file(&hdev->dev, &dev_attr_device_mode);                           // Get device mode
 
         switch(dev->usb_pid) {
+        case USB_DEVICE_ID_RAZER_KRAKEN_V4:
+            device_remove_file(&hdev->dev, &dev_attr_charge_level);
+            device_remove_file(&hdev->dev, &dev_attr_charge_status);
+            hid_hw_close(hdev);
+            break;
         case USB_DEVICE_ID_RAZER_KRAKEN_CLASSIC:
         case USB_DEVICE_ID_RAZER_KRAKEN_CLASSIC_ALT:
             device_remove_file(&hdev->dev, &dev_attr_matrix_effect_none);            // No effect
@@ -842,7 +1054,10 @@ static void razer_kraken_disconnect(struct hid_device *hdev)
         }
     }
 
+stop:
     hid_hw_stop(hdev);
+    if (dev->usb_pid == USB_DEVICE_ID_RAZER_KRAKEN_V4)
+        hid_set_drvdata(hdev, NULL);
     kfree(dev);
     hid_info(hdev, "Razer Device disconnected\n");
 }
@@ -850,6 +1065,13 @@ static void razer_kraken_disconnect(struct hid_device *hdev)
 static int razer_raw_event(struct hid_device *hdev, struct hid_report *report, u8 *data, int size)
 {
     struct razer_kraken_device *device = dev_get_drvdata(&hdev->dev);
+
+    if (device->usb_pid == USB_DEVICE_ID_RAZER_KRAKEN_V4) {
+        if (device->v4 && report->type == HID_INPUT_REPORT)
+            kraken_v4_receive(device->v4, data, size);
+        // Leave all reports available to hidraw and the normal HID input path.
+        return 0;
+    }
 
     //dev_warn(dev, "razerkraken: Got raw message %d\n", size);
 
@@ -874,6 +1096,7 @@ static const struct hid_device_id razer_devices[] = {
     { HID_USB_DEVICE(USB_VENDOR_ID_RAZER,USB_DEVICE_ID_RAZER_KRAKEN_TE) },
     { HID_USB_DEVICE(USB_VENDOR_ID_RAZER,USB_DEVICE_ID_RAZER_KRAKEN_ULTIMATE) },
     { HID_USB_DEVICE(USB_VENDOR_ID_RAZER,USB_DEVICE_ID_RAZER_KRAKEN_KITTY_V2) },
+    { HID_USB_DEVICE(USB_VENDOR_ID_RAZER,USB_DEVICE_ID_RAZER_KRAKEN_V4) },
     { 0 }
 };
 

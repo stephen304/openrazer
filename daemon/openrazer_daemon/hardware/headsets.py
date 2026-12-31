@@ -236,3 +236,14 @@ class RazerKrakenKittyV2(__RazerDevice):
                'set_custom_kraken']
 
     DEVICE_IMAGE = "https://medias-p1.phoenix.razer.com/sys-master-phoenix-images-container/hcc/h6b/9631977570334/kraken-kitty-v2-quartz-500x500.png"
+
+
+class RazerKrakenV4(__RazerDevice):
+    """Razer Kraken V4 connected through its HyperSpeed receiver."""
+    EVENT_FILE_REGEX = re.compile(r'.*Razer_Kraken_V4(?:_2\.4)?_0+-event-if0[35]$')
+
+    USB_VID = 0x1532
+    USB_PID = 0x056C
+    METHODS = ['get_device_type_headset', 'get_battery', 'is_charging']
+
+    DEVICE_IMAGE = "https://dl.razerzone.com/src2/14265/14265-1-en-v1.png"

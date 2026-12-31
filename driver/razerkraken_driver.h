@@ -13,6 +13,7 @@
 #define USB_DEVICE_ID_RAZER_KRAKEN_TE 0x0520
 #define USB_DEVICE_ID_RAZER_KRAKEN_ULTIMATE 0x0527
 #define USB_DEVICE_ID_RAZER_KRAKEN_KITTY_V2 0x0560
+#define USB_DEVICE_ID_RAZER_KRAKEN_V4 0x056C
 
 #define USB_INTERFACE_PROTOCOL_NONE 0
 
@@ -25,6 +26,7 @@ struct razer_kraken_device {
     unsigned char usb_interface_protocol;
     unsigned short usb_pid;
     unsigned short usb_vid;
+    struct razer_kraken_v4_power *v4;
 
     // Will be set with the correct address for setting LED mode for each device
     unsigned short led_mode_address;

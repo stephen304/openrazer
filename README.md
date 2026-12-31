@@ -328,6 +328,7 @@ This will output something similar to this:
 | Razer Kraken Tournament Edition                               |  1532:0520  |
 | Razer Kraken Ultimate                                         |  1532:0527  |
 | Razer Kraken Kitty Edition V2                                 |  1532:0560  |
+| Razer Kraken V4 (HyperSpeed, battery and charging status only) |  1532:056C  |
 | Razer Kraken Kitty Edition                                    |  1532:0F19  |
 
 ### Misc
